@@ -1,5 +1,6 @@
 import json
 import logging
+import math
 import os
 import re
 import sys
@@ -38,7 +39,12 @@ def root_path(filename):
 
 
 def _is_number(value):
-    return isinstance(value, (int, float)) and not isinstance(value, bool)
+    # json.loads accepts NaN and Infinity, which would poison every total
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(value)
+    )
 
 
 def validate_positions(stocks, filename='input'):
@@ -58,6 +64,8 @@ def validate_positions(stocks, filename='input'):
 
         average = details.get('preco-medio')
         if average is not None:
+            if not _is_number(average):
+                raise InputError(f'{filename}: {stock} "preco-medio" must be a number')
             expected = details['quantidade'] * average
             if abs(expected - details['total']) > TOTAL_TOLERANCE:
                 raise InputError(
@@ -103,6 +111,25 @@ def _parse_date(value):
     raise InputError(f'Invalid date {value!r}, use YYYY-MM-DD')
 
 
+# fields each event type reads; anything else is ignored, so a typo in an optional
+# field (historico_ajustado) would silently change the result: warn about it
+EVENT_FIELDS = {
+    'desdobramento': {'fator', 'historico-ajustado'},
+    'grupamento': {'fator', 'historico-ajustado'},
+    'bonificacao': {'quantidade', 'percentual', 'custo-unitario'},
+    'leilao-fracao': {'quantidade', 'valor'},
+    'mudanca-codigo': {'novo-codigo'},
+}
+COMMON_EVENT_FIELDS = {'tipo', 'data', 'codigo', 'observacao'}
+
+
+def _warn_unknown_fields(raw):
+    known = COMMON_EVENT_FIELDS | EVENT_FIELDS.get(raw.get('tipo'), set())
+    unknown = sorted(set(raw) - known)
+    if unknown:
+        logger.warning('Ignoring unknown field(s) %s in event %s', unknown, raw)
+
+
 def parse_events(raw_events):
     """Returns (renames, events) where renames is a list of (date, old, new)"""
     if not isinstance(raw_events, list):
@@ -118,6 +145,7 @@ def parse_events(raw_events):
         if not isinstance(stock, str) or not stock.strip():
             raise InputError(f'Event without "codigo": {raw}')
         stock = normalize_ticker(stock)
+        _warn_unknown_fields(raw)
 
         if kind in ('desdobramento', 'grupamento'):
             factor = raw.get('fator')
@@ -129,9 +157,11 @@ def parse_events(raw_events):
                     f'"fator" is new shares per old share: > 1 for desdobramento, '
                     f'< 1 for grupamento (10:1 -> 0.1): {raw}'
                 )
-            events.append(
-                Split(stock, when, factor, bool(raw.get('historico-ajustado', False)))
-            )
+            adjusted = raw.get('historico-ajustado', False)
+            # bool('false') is True: only accept a real JSON boolean
+            if not isinstance(adjusted, bool):
+                raise InputError(f'"historico-ajustado" must be true or false: {raw}')
+            events.append(Split(stock, when, factor, adjusted))
         elif kind == 'bonificacao':
             quantity = raw.get('quantidade')
             percent = raw.get('percentual')
@@ -162,6 +192,8 @@ def parse_events(raw_events):
             if not isinstance(new, str) or not new.strip():
                 raise InputError(f'Event needs "novo-codigo": {raw}')
             new = normalize_ticker(new)
+            if new == stock:
+                raise InputError(f'"novo-codigo" is the same ticker: {raw}')
             renames.append((when, stock, new))
         else:
             raise InputError(f'Unknown event type {kind!r}: {raw}')

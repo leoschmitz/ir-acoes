@@ -496,3 +496,81 @@ class TestThirdSweep(TestCase):
         parse_events(
             [{'tipo': 'grupamento', 'data': '2024-03-10', 'codigo': 'A', 'fator': 0.1}]
         )
+
+
+class TestFourthSweep(TestCase):
+    def _split(self, **extra):
+        raw = {'tipo': 'desdobramento', 'data': '2024-04-16', 'codigo': 'A', 'fator': 2}
+        raw.update(extra)
+        return parse_events([raw])
+
+    def test_adjusted_history_must_be_boolean(self):
+        # bool('false') is True: the string used to turn the flag on
+        for value in ('false', 'true', 0, 1):
+            with self.assertRaises(InputError):
+                self._split(**{'historico-ajustado': value})
+        adjusted = self._split(**{'historico-ajustado': True})[1][0]
+        self.assertTrue(adjusted.adjusted_history)
+        self.assertFalse(self._split()[1][0].adjusted_history)
+
+    def test_unknown_event_field_warns(self):
+        with self.assertLogs('taxes.file_handlers', level='WARNING') as logs:
+            self._split(historico_ajustado=True)
+        self.assertIn('historico_ajustado', logs.output[0])
+        with self.assertNoLogs('taxes.file_handlers', level='WARNING'):
+            self._split(observacao='nota livre')
+
+    def test_non_finite_numbers_rejected(self):
+        for details in (
+            {'total': float('nan'), 'quantidade': 10},
+            {'total': 10, 'quantidade': float('inf')},
+            {'total': 105, 'quantidade': 10, 'preco-medio': '10.5'},
+        ):
+            with self.assertRaises(InputError):
+                validate_positions({'A': details})
+        with self.assertRaises(InputError):
+            self._split(fator=float('inf'))
+
+    def test_rename_to_same_ticker_rejected(self):
+        with self.assertRaises(InputError):
+            parse_events(
+                [
+                    {
+                        'tipo': 'mudanca-codigo',
+                        'data': '2024-03-10',
+                        'codigo': 'ACAO3F',
+                        'novo-codigo': 'ACAO3',
+                    }
+                ]
+            )
+
+    def test_rename_into_held_ticker_merges_positions(self):
+        # CPLE5 -> CPLE3 migration while already holding CPLE3
+        positions = {
+            'OLD5': {'total': 100.0, 'quantidade': 10},
+            'NEW3': {'total': 300.0, 'quantidade': 10},
+        }
+        report = Report(
+            positions,
+            {YEAR: {'NEW3': [data.Sell('NEW3', 5, 30.0, d(6), 150.0)]}},
+            renames=[(d(3), 'OLD5', 'NEW3')],
+        )
+        report.prepare()
+        self.assertEqual([s.stock for s in report.stocks], ['NEW3'])
+        stock = report.stocks[0]
+        self.assertEqual(stock.previous_quantity, 20)
+        self.assertAlmostEqual(stock.previous_total, 400.0)
+        # average 20.00: 5 sold at 30.00 -> 50.00 profit
+        self.assertAlmostEqual(report.profit(), 50.0)
+        self.assertAlmostEqual(stock.position_total(), 300.0)
+
+    def test_adjusted_split_bought_during_year_does_not_warn(self):
+        buy = data.Buy('A', 10, 5.0, d(2, 5))
+        split = data.Split('A', d(4, 16), 2, adjusted_history=True)
+        with self.assertNoLogs('taxes.data', level='WARNING'):
+            year = data.YearOperations('A', YEAR, {}, [buy], [split])
+        self.assertEqual(year.accumulated_quantity(), 10)
+        # nothing held and nothing traded before the ex-date: still a warning
+        late = data.Buy('A', 10, 5.0, d(5, 5))
+        with self.assertLogs('taxes.data', level='WARNING'):
+            data.YearOperations('A', YEAR, {}, [late], [split])

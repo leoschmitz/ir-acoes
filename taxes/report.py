@@ -54,10 +54,19 @@ def apply_renames(positions, operations, renames, year, events=()):
         if when.year > year:
             continue
         if old in positions:
+            moved = positions.pop(old)
             if new in positions:
-                raise ValueError(f'Rename {old}->{new}: {new} already has a position')
-            positions[new] = positions.pop(old)
-            logger.info('Position %s renamed to %s', old, new)
+                # conversion into a class already held (CPLE5 -> CPLE3): same
+                # security from now on, one weighted average cost
+                held = positions[new]
+                positions[new] = {
+                    'total': held['total'] + moved['total'],
+                    'quantidade': held['quantidade'] + moved['quantidade'],
+                }
+                logger.info('Position %s merged into %s: %s', old, new, positions[new])
+            else:
+                positions[new] = moved
+                logger.info('Position %s renamed to %s', old, new)
         if when.year == year and old in operations:
             for op in operations.pop(old):
                 op.stock = new
