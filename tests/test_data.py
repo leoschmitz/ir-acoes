@@ -76,9 +76,8 @@ class TestMonthOperations(TestCase):
 
 
 class TestYearOpsSingleStock(TestCase):
-    # issue #1 will fix this
-    def test_same_month_buy_sell(self):
-        with self.assertRaises(AssertionError):
+    def test_same_day_buy_sell_is_day_trade(self):
+        with self.assertRaises(data.DayTradeError):
             data.YearOperations(
                 'STOC4',
                 YEAR,
@@ -89,8 +88,28 @@ class TestYearOpsSingleStock(TestCase):
                 ],
             )
 
-    # issue #2 will fix this
+    def test_same_month_buy_sell_chronological(self):
+        # issue #1: buy, sell and buy again in the same month
+        year = data.YearOperations(
+            'STOC4',
+            YEAR,
+            {'total': 100.0, 'quantidade': 100},
+            [
+                data.Buy(stock='STOC4', quantity=100, price=2.0, date=date(YEAR, 1, 2)),
+                data.Sell(
+                    stock='STOC4', quantity=100, price=3.0, date=date(YEAR, 1, 3)
+                ),
+                data.Buy(stock='STOC4', quantity=100, price=5.0, date=date(YEAR, 1, 4)),
+            ],
+        )
+        year.calculate_loss_or_profit()
+        # average 1.5 when selling: 300 - 150
+        self.assertAlmostEqual(year.operation_results[0], 150.0)
+        self.assertEqual(year.accumulated_quantity(), 200)
+        self.assertAlmostEqual(year.position_total(), 650.0)
+
     def test_sell_more_than_20k_in_a_month(self):
+        # issue #2: no longer an error, the report decides if it is taxable
         year = data.YearOperations(
             'STOC4',
             YEAR,
@@ -100,8 +119,8 @@ class TestYearOpsSingleStock(TestCase):
                 data.Sell(stock='STOC4', quantity=1, price=20000.01, date=FEB),
             ],
         )
-        with self.assertRaises(AssertionError):
-            year.calculate_loss_or_profit()
+        year.calculate_loss_or_profit()
+        self.assertAlmostEqual(year.operation_results[1], 0.01)
 
     def test_calculate_loss_only_buy_ops(self):
         year = data.YearOperations(
