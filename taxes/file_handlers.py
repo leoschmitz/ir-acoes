@@ -10,6 +10,7 @@ from openpyxl import load_workbook
 
 from taxes.data import Bonus
 from taxes.data import Buy
+from taxes.data import FractionAuction
 from taxes.data import Sell
 from taxes.data import Split
 
@@ -87,9 +88,13 @@ def _parse_date(value):
 
 def parse_events(raw_events):
     """Returns (renames, events) where renames is a list of (date, old, new)"""
+    if not isinstance(raw_events, list):
+        raise InputError('eventos.json must be a list of events')
     renames = []
     events = []
     for raw in raw_events:
+        if not isinstance(raw, dict):
+            raise InputError(f'Invalid event {raw!r}')
         kind = raw.get('tipo')
         when = _parse_date(raw.get('data'))
         stock = raw.get('codigo')
@@ -108,15 +113,26 @@ def parse_events(raw_events):
             percent = raw.get('percentual')
             if (quantity is None) == (percent is None):
                 raise InputError(f'Use "quantidade" or "percentual": {raw}')
-            if not _is_number(raw.get('custo-unitario')):
-                raise InputError(f'Event needs "custo-unitario": {raw}')
+            amount = quantity if percent is None else percent
+            if not _is_number(amount) or amount <= 0:
+                raise InputError(f'"quantidade"/"percentual" must be positive: {raw}')
+            unit_cost = raw.get('custo-unitario')
+            if not _is_number(unit_cost) or unit_cost < 0:
+                raise InputError(f'Event needs a numeric "custo-unitario": {raw}')
             events.append(Bonus(stock, when, raw['custo-unitario'], quantity, percent))
         elif kind == 'leilao-fracao':
             quantity = raw.get('quantidade')
             value = raw.get('valor')
-            if not _is_number(quantity) or not _is_number(value) or quantity <= 0:
+            if (
+                not _is_number(quantity)
+                or not _is_number(value)
+                or quantity <= 0
+                or value < 0
+            ):
                 raise InputError(f'Event needs "quantidade" and "valor": {raw}')
-            events.append(Sell(stock, quantity, value / quantity, when, value))
+            events.append(
+                FractionAuction(stock, quantity, value / quantity, when, value)
+            )
         elif kind == 'mudanca-codigo':
             new = raw.get('novo-codigo')
             if not new:
@@ -133,7 +149,11 @@ def load_events_file(filename='eventos.json'):
         logger.info('No %s, no corporate events', filename)
         return [], []
     with open(path, encoding='utf-8') as file:
-        return parse_events(json.loads(file.read()))
+        try:
+            raw_events = json.loads(file.read())
+        except json.JSONDecodeError as error:
+            raise InputError(f'Invalid json file {path} ({error})') from error
+    return parse_events(raw_events)
 
 
 class col(IntEnum):
