@@ -47,7 +47,8 @@ Exemplo:
 O extrato de negociações da B3 não traz desdobramentos, grupamentos, bonificações nem troca
 de código. Sem eles o preço médio fica errado. Informe-os em `eventos.json` (lista; cada
 execução usa apenas os eventos do ano da planilha, então o arquivo pode acumular anos).
-Use a **data ex**. Campos extras (ex.: `observacao`) são ignorados.
+Use a **data ex**. `observacao` é livre; outros campos desconhecidos são ignorados
+com um aviso (confira a grafia, ex.: `historico-ajustado`).
 
 ```
 [
@@ -68,10 +69,12 @@ Use a **data ex**. Campos extras (ex.: `observacao`) são ignorados.
 - `fator`: novas ações por ação antiga (1:2 → 2; 10:1 → 0.1). O custo total não muda.
 - `historico-ajustado`: use quando a planilha da B3 já mostra as negociações anteriores ao
   evento com quantidade/preço ajustados (a B3 às vezes faz isso em extratos baixados depois do
-  evento). Aí só a posição inicial é ajustada.
+  evento). Aí só a posição inicial é ajustada. Use `true`/`false` (sem aspas).
 - `bonificacao`: `percentual` (sobre a posição na data ex, frações incluídas) ou `quantidade`;
   `custo-unitario` é o valor atribuído pela empresa por ação.
 - `leilao-fracao`: venda das frações (conta como alienação no mês).
+- `mudanca-codigo` para um código que você já tem (ex.: PN convertida em ON): as posições
+  são somadas, com um único custo médio.
 - O script avisa quando o preço varia mais de 25% entre negociações de uma ação mantida em
   carteira: pode ser um evento faltando.
 

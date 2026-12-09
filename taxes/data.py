@@ -240,7 +240,12 @@ class YearOperations:
                     quantity -= item.quantity
                     total -= cost
                 elif isinstance(item, Split):
-                    if is_zero(quantity):
+                    # with adjusted history, shares bought during the year before
+                    # the ex-date are already adjusted: no opening position is fine
+                    bought_before = item.adjusted_history and any(
+                        op.date < item.date for op in operations
+                    )
+                    if is_zero(quantity) and not bought_before:
                         logger.warning(
                             '%s split on %s but there is no position: wrong ticker '
                             'in eventos.json?',
