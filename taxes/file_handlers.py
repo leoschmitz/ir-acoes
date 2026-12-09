@@ -1,46 +1,164 @@
+import json
 import logging
 import os
+import re
 import sys
-import json
 from datetime import datetime
 from enum import IntEnum
+
 from openpyxl import load_workbook
+
+from taxes.data import Bonus
 from taxes.data import Buy
 from taxes.data import Sell
+from taxes.data import Split
 
 logger = logging.getLogger(__name__)
 
+ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+# preco-medio is saved with 9 decimals and total with 2
+TOTAL_TOLERANCE = 0.05
+# B3 "Valor" vs Quantidade * Preço: Preço is a rounded average of the executions
+VALUE_TOLERANCE = 1.0
+
+ACCEPTED_MARKETS = ('MERCADO À VISTA', 'MERCADO FRACIONÁRIO')
+FRACTIONAL_TICKER = re.compile(r'^([A-Z0-9]{4}\d{1,2})F$')
+
+
+class InputError(ValueError):
+    """Invalid user input file"""
+
+
+def root_path(filename):
+    return os.path.join(ROOT_DIR, filename)
+
+
+def _is_number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def validate_positions(stocks, filename='input'):
+    for stock, details in stocks.items():
+        logger.info('Checking %s...', stock)
+        for key in ('total', 'quantidade'):
+            if not _is_number(details.get(key)):
+                raise InputError(f'{filename}: {stock} needs a numeric "{key}"')
+        if details['quantidade'] < 0 or details['total'] < 0:
+            raise InputError(f'{filename}: {stock} has a negative value')
+        if details['quantidade'] == 0 and details['total']:
+            raise InputError(f'{filename}: {stock} has total but no quantity')
+
+        average = details.get('preco-medio')
+        if average is not None:
+            expected = details['quantidade'] * average
+            if abs(expected - details['total']) > TOTAL_TOLERANCE:
+                raise InputError(
+                    f'{filename}: {stock} total {details["total"]} does not match '
+                    f'quantidade * preco-medio = {round(expected, 2)}'
+                )
+
 
 def load_input_file(filename):
-    if not os.path.exists(filename):
-        logger.error('Missing %s', filename)
+    path = root_path(filename)
+    if not os.path.exists(path):
+        logger.error('Missing %s', path)
         sys.exit(1)
 
-    with open(filename) as file:
+    with open(path, encoding='utf-8') as file:
         try:
             stocks = json.loads(file.read())
         except json.JSONDecodeError as error:
-            logger.info('Invalid json file %s. Fix it and then retry.', filename)
+            logger.error(
+                'Invalid json file %s (%s). Fix it and then retry.', path, error
+            )
             sys.exit(1)
 
-    # sanity check
-    for stock, details in stocks.items():
-        logger.info('Checking %s...', stock)
-        assert 'preco-medio' in details
-        assert 'quantidade' in details
-
+    validate_positions(stocks, filename)
     logger.info('...all good!')
-
     return stocks
+
+
+def _parse_date(value):
+    if isinstance(value, str):
+        return datetime.strptime(value, '%Y-%m-%d').date()
+    raise InputError(f'Invalid date {value!r}, use YYYY-MM-DD')
+
+
+def parse_events(raw_events):
+    """Returns (renames, events) where renames is a list of (date, old, new)"""
+    renames = []
+    events = []
+    for raw in raw_events:
+        kind = raw.get('tipo')
+        when = _parse_date(raw.get('data'))
+        stock = raw.get('codigo')
+        if not stock:
+            raise InputError(f'Event without "codigo": {raw}')
+
+        if kind in ('desdobramento', 'grupamento'):
+            factor = raw.get('fator')
+            if not _is_number(factor) or factor <= 0:
+                raise InputError(f'Event needs a positive "fator": {raw}')
+            events.append(
+                Split(stock, when, factor, bool(raw.get('historico-ajustado', False)))
+            )
+        elif kind == 'bonificacao':
+            quantity = raw.get('quantidade')
+            percent = raw.get('percentual')
+            if (quantity is None) == (percent is None):
+                raise InputError(f'Use "quantidade" or "percentual": {raw}')
+            if not _is_number(raw.get('custo-unitario')):
+                raise InputError(f'Event needs "custo-unitario": {raw}')
+            events.append(Bonus(stock, when, raw['custo-unitario'], quantity, percent))
+        elif kind == 'leilao-fracao':
+            quantity = raw.get('quantidade')
+            value = raw.get('valor')
+            if not _is_number(quantity) or not _is_number(value) or quantity <= 0:
+                raise InputError(f'Event needs "quantidade" and "valor": {raw}')
+            events.append(Sell(stock, quantity, value / quantity, when, value))
+        elif kind == 'mudanca-codigo':
+            new = raw.get('novo-codigo')
+            if not new:
+                raise InputError(f'Event needs "novo-codigo": {raw}')
+            renames.append((when, stock, new))
+        else:
+            raise InputError(f'Unknown event type {kind!r}: {raw}')
+    return renames, events
+
+
+def load_events_file(filename='eventos.json'):
+    path = root_path(filename)
+    if not os.path.exists(path):
+        logger.info('No %s, no corporate events', filename)
+        return [], []
+    with open(path, encoding='utf-8') as file:
+        return parse_events(json.loads(file.read()))
 
 
 class col(IntEnum):
     date = 0
     type_ = 1
+    market = 2
     code = 5
     quantity = 6
     price = 7
     total = 8
+
+
+def _whole_quantity(value, row):
+    if isinstance(value, float) and value.is_integer():
+        value = int(value)
+    if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
+        raise InputError(f'Invalid quantity {value!r} in {row}')
+    return value
+
+
+def normalize_ticker(code):
+    """Fractional market tickers (PETR4F) are the same stock as PETR4"""
+    code = code.strip().upper()
+    match = FRACTIONAL_TICKER.match(code)
+    return match.group(1) if match else code
 
 
 def _parse_b3_file(filename):
@@ -50,68 +168,87 @@ def _parse_b3_file(filename):
     worksheet = workbook['Negociação']
     rows = iter(worksheet.rows)
     titles = [title.value for title in next(rows)]
-    logger.info('Loading -> %s', ', '.join(titles))
+    logger.info('Loading -> %s', ', '.join(str(title) for title in titles))
 
     assert 'Data do Negócio' == titles[col.date]
     assert 'Tipo de Movimentação' == titles[col.type_]
+    assert 'Mercado' == titles[col.market]
     assert 'Código de Negociação' == titles[col.code]
     assert 'Quantidade' == titles[col.quantity]
     assert 'Preço' == titles[col.price]
+    assert 'Valor' == titles[col.total]
 
     year = 0
     stocks = {}
     for row in rows:
         row = [cell.value for cell in row]
+        if all(value is None or value == '' for value in row):
+            continue
         logger.debug(row)
 
-        op_type = row[col.type_].upper()
-        assert op_type in ('VENDA', 'COMPRA')
+        op_type = str(row[col.type_]).strip().upper()
+        if op_type not in ('VENDA', 'COMPRA'):
+            raise InputError(f'Unknown operation type in {row}')
+
+        market = str(row[col.market]).strip().upper()
+        if market not in ACCEPTED_MARKETS:
+            raise InputError(f'Only stocks on the spot market are supported: {row}')
 
         date = row[col.date]
         if isinstance(date, str):
-            date = datetime.strptime(row[col.date], '%d/%m/%Y').date()
+            date = datetime.strptime(date.strip(), '%d/%m/%Y').date()
         else:
+            # a date typed/edited in Excel: B3 exports dd/mm/yyyy text
             date = date.date()
+            logger.warning('Row with an Excel date (edited by hand?): %s', row)
+        if date.weekday() >= 5:
+            logger.warning('Operation on a weekend, please check: %s', row)
         # validate there is a single year in the Excel sheet
         if not year:
             year = date.year
-        assert year == date.year
+        if year != date.year:
+            raise InputError(f'More than one year in the sheet: {year} and {date}')
 
-        quantity = row[col.quantity]
-        assert isinstance(quantity, int)
+        quantity = _whole_quantity(row[col.quantity], row)
         price = float(row[col.price])
-        code = row[col.code]
+        value = float(row[col.total])
+        code = normalize_ticker(row[col.code])
 
-        if op_type == 'COMPRA':
-            operation = Buy(code, quantity, price, date)
-        else:
-            operation = Sell(code, quantity, price, date)
+        operation_class = Buy if op_type == 'COMPRA' else Sell
+        operation = operation_class(code, quantity, price, date, value)
 
-        try:
-            assert round(operation.total, 2) == round(row[col.total], 2)
-        except AssertionError:
-            logger.warning("No match between %s and %s ", round(operation.total, 2), round(row[col.total], 2))
-            if abs(round(operation.total, 2) - round(row[col.total], 2)) > 1.0:
-                raise
-        if operation.stock not in stocks:
-            stocks[operation.stock] = [operation]
-        else:
-            stocks[operation.stock].append(operation)
+        difference = abs(round(quantity * price, 2) - round(value, 2))
+        if difference > 0.01:
+            logger.debug(
+                'Valor %s differs from quantity * price %s, using Valor',
+                value,
+                round(quantity * price, 2),
+            )
+        if difference > VALUE_TOLERANCE:
+            raise InputError(f'Valor does not match quantity * price in {row}')
+
+        stocks.setdefault(operation.stock, []).append(operation)
 
     workbook.close()
+    if not stocks:
+        raise InputError(f'No operations in {filename}')
     return {year: stocks}
 
 
-def load_b3_file():
+def load_b3_file(directory=ROOT_DIR):
     xlsx_filenames = []
     logger.info('Loading B3 file')
-    for filename in os.listdir(os.path.dirname(__file__).replace('taxes', '')):
-        if filename.endswith('xlsx'):
+    for filename in os.listdir(directory):
+        # ~$name.xlsx are Excel lock files
+        if filename.endswith('.xlsx') and not filename.startswith('~$'):
             xlsx_filenames.append(filename)
 
-    assert len(xlsx_filenames) == 1
+    if len(xlsx_filenames) != 1:
+        raise InputError(
+            f'Expected exactly one .xlsx in {directory}, found {xlsx_filenames}'
+        )
 
-    return _parse_b3_file(xlsx_filenames[0])
+    return _parse_b3_file(os.path.join(directory, xlsx_filenames[0]))
 
 
 def pretty_json(year: int, content: dict):
@@ -120,22 +257,27 @@ def pretty_json(year: int, content: dict):
         'indent': 4,
         'ensure_ascii': False,
     }
-    with open(f'posicoes-finais.{year}.json', 'w', encoding='utf-8') as outfile:
+    path = root_path(f'posicoes-finais.{year}.json')
+    with open(path, 'w', encoding='utf-8') as outfile:
         json.dump(content, outfile, **dump_args)
         outfile.write('\n')
 
 
-def save_output(stocks):
+def format_quantity(quantity):
+    rounded = round(quantity, 6)
+    return int(rounded) if float(rounded).is_integer() else rounded
+
+
+def save_output(stocks, year):
     content = {}
     for stock in stocks:
-        if not stock.accumulated_quantity():
+        quantity = stock.accumulated_quantity()
+        if not quantity:
             continue
 
         content[stock.stock] = {
-            'total': round(
-                stock.accumulated_quantity() * stock.accumulated_average(), 2
-            ),
+            'total': round(stock.position_total(), 2),
             'preco-medio': round(stock.accumulated_average(), 9),
-            'quantidade': stock.accumulated_quantity(),
+            'quantidade': format_quantity(quantity),
         }
-    pretty_json(stocks[0].year, content)
+    pretty_json(year, content)
