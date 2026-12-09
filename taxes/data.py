@@ -219,7 +219,10 @@ class YearOperations:
             while index < len(timeline) and timeline[index][0].month == month:
                 item = timeline[index][1]
                 index += 1
-                if isinstance(item, (Buy, Sell)):
+                # a leilão de frações price is not a market quote (and may be zero)
+                if isinstance(item, (Buy, Sell)) and not isinstance(
+                    item, FractionAuction
+                ):
                     self._warn_price_jump(last_trade, item)
                     last_trade = item
                 if isinstance(item, Buy):
@@ -278,6 +281,8 @@ class YearOperations:
         if previous is None or self.events:
             return
         prices = (previous.price, current.price)
+        if min(prices) <= 0:
+            return
         if max(prices) / min(prices) > SUSPICIOUS_PRICE_RATIO:
             logger.warning(
                 '%s price went from %s (%s) to %s (%s) while holding it: '

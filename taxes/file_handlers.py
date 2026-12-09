@@ -20,8 +20,10 @@ ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 # preco-medio is saved with 9 decimals and total with 2
 TOTAL_TOLERANCE = 0.05
-# B3 "Valor" vs Quantidade * Preço: Preço is a rounded average of the executions
+# B3 "Valor" vs Quantidade * Preço: Preço is the average of the executions rounded
+# to cents, so the difference grows with the quantity (up to R$ 0,005 per share)
 VALUE_TOLERANCE = 1.0
+PRICE_ROUNDING = 0.005
 
 ACCEPTED_MARKETS = ('MERCADO À VISTA', 'MERCADO FRACIONÁRIO')
 FRACTIONAL_TICKER = re.compile(r'^([A-Z0-9]{4}\d{1,2})F$')
@@ -40,8 +42,12 @@ def _is_number(value):
 
 
 def validate_positions(stocks, filename='input'):
+    if not isinstance(stocks, dict):
+        raise InputError(f'{filename} must be an object: {{"TICKER": {{...}}}}')
     for stock, details in stocks.items():
         logger.info('Checking %s...', stock)
+        if not isinstance(details, dict):
+            raise InputError(f'{filename}: {stock} must be an object')
         for key in ('total', 'quantidade'):
             if not _is_number(details.get(key)):
                 raise InputError(f'{filename}: {stock} needs a numeric "{key}"')
@@ -77,7 +83,18 @@ def load_input_file(filename):
 
     validate_positions(stocks, filename)
     logger.info('...all good!')
-    return stocks
+    return normalize_positions(stocks, filename)
+
+
+def normalize_positions(stocks, filename='input'):
+    """Same ticker spelling as the B3 sheet (petr4 / PETR4F -> PETR4)"""
+    normalized = {}
+    for stock, details in stocks.items():
+        code = normalize_ticker(stock)
+        if code in normalized:
+            raise InputError(f'{filename}: {code} appears more than once')
+        normalized[code] = details
+    return normalized
 
 
 def _parse_date(value):
@@ -98,13 +115,20 @@ def parse_events(raw_events):
         kind = raw.get('tipo')
         when = _parse_date(raw.get('data'))
         stock = raw.get('codigo')
-        if not stock:
+        if not isinstance(stock, str) or not stock.strip():
             raise InputError(f'Event without "codigo": {raw}')
+        stock = normalize_ticker(stock)
 
         if kind in ('desdobramento', 'grupamento'):
             factor = raw.get('fator')
             if not _is_number(factor) or factor <= 0:
                 raise InputError(f'Event needs a positive "fator": {raw}')
+            # 1:2 desdobramento -> 2; 10:1 grupamento -> 0.1
+            if (kind == 'desdobramento') != (factor > 1) or factor == 1:
+                raise InputError(
+                    f'"fator" is new shares per old share: > 1 for desdobramento, '
+                    f'< 1 for grupamento (10:1 -> 0.1): {raw}'
+                )
             events.append(
                 Split(stock, when, factor, bool(raw.get('historico-ajustado', False)))
             )
@@ -135,8 +159,9 @@ def parse_events(raw_events):
             )
         elif kind == 'mudanca-codigo':
             new = raw.get('novo-codigo')
-            if not new:
+            if not isinstance(new, str) or not new.strip():
                 raise InputError(f'Event needs "novo-codigo": {raw}')
+            new = normalize_ticker(new)
             renames.append((when, stock, new))
         else:
             raise InputError(f'Unknown event type {kind!r}: {raw}')
@@ -244,7 +269,7 @@ def _parse_b3_file(filename):
                 value,
                 round(quantity * price, 2),
             )
-        if difference > VALUE_TOLERANCE:
+        if difference > max(VALUE_TOLERANCE, quantity * PRICE_ROUNDING + 0.01):
             raise InputError(f'Valor does not match quantity * price in {row}')
 
         stocks.setdefault(operation.stock, []).append(operation)
