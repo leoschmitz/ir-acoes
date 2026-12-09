@@ -227,3 +227,128 @@ class TestReport(TestCase):
         )
         self.assertEqual([s.stock for s in report.stocks], ['NEW5'])
         self.assertAlmostEqual(report.profit(), 20.0)
+
+
+class TestSecondPass(TestCase):
+    def _report(self, operations, positions=None, events=(), renames=()):
+        b3 = {}
+        for op in operations:
+            b3.setdefault(op.stock, []).append(op)
+        report = Report(positions or {}, {YEAR: b3}, events=events, renames=renames)
+        report.prepare()
+        return report
+
+    def test_fraction_auction_is_not_day_trade(self):
+        # the auction of fractions lands on a day the investor also bought
+        _, events = parse_events(
+            [
+                {
+                    'tipo': 'bonificacao',
+                    'data': '2024-04-30',
+                    'codigo': 'AAAA3',
+                    'percentual': 10,
+                    'custo-unitario': 1.0,
+                },
+                {
+                    'tipo': 'leilao-fracao',
+                    'data': '2024-06-10',
+                    'codigo': 'AAAA3',
+                    'quantidade': 0.4,
+                    'valor': 4.0,
+                },
+            ]
+        )
+        report = self._report(
+            [data.Buy('AAAA3', 10, 10.0, d(6, 10))],
+            {'AAAA3': {'total': 40.0, 'quantidade': 4}},
+            events,
+        )
+        self.assertAlmostEqual(report.stocks[0].accumulated_quantity(), 14)
+        self.assertAlmostEqual(report.summary[5].sales, 4.0)
+
+    def test_event_under_old_ticker_follows_rename(self):
+        _, events = parse_events(
+            [
+                {
+                    'tipo': 'desdobramento',
+                    'data': '2024-03-01',
+                    'codigo': 'OLD3',
+                    'fator': 2,
+                }
+            ]
+        )
+        report = self._report(
+            [data.Sell('NEW3', 20, 6.0, d(5, 2))],
+            {'OLD3': {'total': 100.0, 'quantidade': 10}},
+            events,
+            renames=[(d(6), 'OLD3', 'NEW3')],
+        )
+        self.assertEqual([s.stock for s in report.stocks], ['NEW3'])
+        self.assertAlmostEqual(report.profit(), 20.0)
+
+    def test_exactly_20k_with_float_noise_is_exempt(self):
+        # 672.33 + 2797.84 + 16529.83 is 20000.000000000004 in floats
+        positions = {
+            'AAAA3': {'total': 600.0, 'quantidade': 1},
+            'BBBB3': {'total': 2700.0, 'quantidade': 1},
+            'CCCC3': {'total': 16000.0, 'quantidade': 1},
+        }
+        report = self._report(
+            [
+                data.Sell('AAAA3', 1, 672.33, d(3)),
+                data.Sell('BBBB3', 1, 2797.84, d(3)),
+                data.Sell('CCCC3', 1, 16529.83, d(3)),
+            ],
+            positions,
+        )
+        self.assertTrue(report.summary[2].exempt)
+
+    def test_irrf_carried_to_next_taxable_month(self):
+        positions = {'AAAA3': {'total': 60000.0, 'quantidade': 2000}}
+        report = self._report(
+            [
+                # March: R$ 25k sold at a loss, IRRF 1.25 withheld and not deducted
+                data.Sell('AAAA3', 1000, 25.0, d(3)),
+                # May: R$ 40k sold, gain 10k, IR 1500 - 2 (May) - 1.25 (March)
+                data.Sell('AAAA3', 1000, 40.0, d(5)),
+            ],
+            positions,
+        )
+        with self.assertLogs('taxes.report', level='INFO') as logs:
+            report.losses()
+        may = [line for line in logs.output if 'May Mercado' in line][0]
+        self.assertIn('IRRF deduzido 3.25', may)
+        # 5000 loss from March compensated: (10000 - 5000) * 15% - 3.25
+        self.assertIn('DARF 6015 a pagar 746.75', may)
+
+    def test_bonus_without_position_raises(self):
+        with self.assertRaises(ValueError):
+            data.YearOperations(
+                'AAAA3', YEAR, {}, [], [data.Bonus('AAAA3', d(4), 5.0, quantity=10)]
+            )
+
+    def test_events_validation(self):
+        for raw in (
+            {'tipo': 'x'},
+            ['not a dict'],
+            [
+                {
+                    'tipo': 'bonificacao',
+                    'data': '2024-04-30',
+                    'codigo': 'B',
+                    'quantidade': '71',
+                    'custo-unitario': 5.0,
+                }
+            ],
+            [
+                {
+                    'tipo': 'bonificacao',
+                    'data': '2024-04-30',
+                    'codigo': 'B',
+                    'percentual': -10,
+                    'custo-unitario': 5.0,
+                }
+            ],
+        ):
+            with self.assertRaises(InputError):
+                parse_events(raw)

@@ -1,6 +1,7 @@
 import logging
 from calendar import month_name
 from dataclasses import dataclass
+from dataclasses import replace
 
 from taxes.data import EXEMPTION_LIMIT
 from taxes.data import Sell
@@ -10,8 +11,11 @@ from taxes.file_handlers import format_quantity
 logger = logging.getLogger(__name__)
 
 TAX_RATE = 0.15
-# IRRF "dedo-duro" withheld on sales in taxable months, deducted from the DARF
+# IRRF "dedo-duro" withheld on sales, deducted from the IR due in the month or,
+# when there is no IR due, in the following months
 IRRF_RATE = 0.00005
+# IRRF up to this value is not withheld
+MINIMUM_IRRF = 1.0
 # a DARF below this is not paid, it is added to the next one
 MINIMUM_DARF = 10.0
 
@@ -39,10 +43,13 @@ class MonthSummary:
         return self.result
 
 
-def apply_renames(positions, operations, renames, year):
-    """mudanca-codigo: moves positions/operations from the old to the new ticker"""
+def apply_renames(positions, operations, renames, year, events=()):
+    """mudanca-codigo: moves positions/operations/events from the old to the new
+    ticker. Returns (positions, operations, events)
+    """
     positions = dict(positions)
     operations = {stock: list(ops) for stock, ops in operations.items()}
+    events = list(events)
     for when, old, new in sorted(renames):
         if when.year > year:
             continue
@@ -56,7 +63,12 @@ def apply_renames(positions, operations, renames, year):
                 op.stock = new
                 operations.setdefault(new, []).append(op)
             logger.info('Operations of %s renamed to %s', old, new)
-    return positions, operations
+        if when.year == year:
+            for index, event in enumerate(events):
+                if event.stock == old and event.date.year == year:
+                    events[index] = replace(event, stock=new)
+                    logger.info('Event %s renamed to %s', event, new)
+    return positions, operations, events
 
 
 class Report:
@@ -66,10 +78,10 @@ class Report:
         # at least one operation is required and 1 year only
         assert len(b3input) == 1
         self.year = list(b3input.keys())[0]
-        self.current, self.b3input = apply_renames(
-            current_position, b3input[self.year], renames, self.year
+        events = [event for event in events if event.date.year == self.year]
+        self.current, self.b3input, self.events = apply_renames(
+            current_position, b3input[self.year], renames, self.year, events
         )
-        self.events = [event for event in events if event.date.year == self.year]
         if previous_loss < 0:
             raise ValueError(
                 'previous_loss is the loss to compensate, a positive value'
@@ -107,8 +119,13 @@ class Report:
         logger.info('--------------')
         self.summary = []
         for month in range(12):
-            sold = sum(stock.months[month].sell.total for stock in self.stocks)
-            result = sum(stock.operation_results[month] for stock in self.stocks)
+            # rounded to cents: float noise must not push R$ 20.000,00 over the limit
+            sold = round(
+                sum(stock.months[month].sell.total for stock in self.stocks), 2
+            )
+            result = round(
+                sum(stock.operation_results[month] for stock in self.stocks), 2
+            )
             summary = MonthSummary(month + 1, sold, result)
             self.summary.append(summary)
             logger.info(
@@ -167,28 +184,41 @@ class Report:
         )
         loss_to_compensate = self.previous_loss
         pending_darf = 0.0
+        # IRRF withheld and not deducted yet
+        irrf_credit = 0.0
         results = []
         for month in self.summary:
             declared = month.declared_result
             results.append(declared)
             line = f'{month_name[month.month]} Mercado à Vista {round(declared, 2)}'
+            irrf = month.sales * IRRF_RATE
+            if irrf > MINIMUM_IRRF:
+                irrf_credit += irrf
+                line += f' | IRRF retido {round(irrf, 2)}'
             if declared < 0.0:
                 loss_to_compensate += -declared
             elif declared > 0.0:
                 compensated = min(loss_to_compensate, declared)
                 loss_to_compensate -= compensated
                 tax = (declared - compensated) * TAX_RATE
-                irrf = month.sales * IRRF_RATE
-                pending_darf += max(tax - irrf, 0.0)
+                deducted = min(irrf_credit, tax)
+                irrf_credit -= deducted
+                pending_darf += tax - deducted
                 line += (
                     f' | prejuízo compensado {round(compensated, 2)}, IR '
-                    f'{round(tax, 2)}, IRRF {round(irrf, 2)}'
+                    f'{round(tax, 2)}, IRRF deduzido {round(deducted, 2)}'
                 )
-                if pending_darf >= MINIMUM_DARF:
+                if round(pending_darf, 2) >= MINIMUM_DARF:
                     line += f', DARF 6015 a pagar {round(pending_darf, 2)}'
                     pending_darf = 0.0
             logger.info(line)
         if pending_darf:
             logger.info('DARF below R$ 10,00 not paid yet: %s', round(pending_darf, 2))
+        if irrf_credit:
+            logger.info(
+                'IRRF not deducted in %s (deduct it in the Declaração de Ajuste): %s',
+                self.year,
+                round(irrf_credit, 2),
+            )
         logger.info('Prejuízo a compensar em 31/12 %s', round(loss_to_compensate, 2))
         return results, loss_to_compensate

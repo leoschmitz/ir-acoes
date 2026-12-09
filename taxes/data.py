@@ -45,7 +45,15 @@ class Buy(Operation):
 
 
 class Sell(Operation):
-    """Sell op (also used for auctions of fractions)"""
+    """Sell op"""
+
+
+class FractionAuction(Sell):
+    """Leilão de frações: B3 sells the fractions left by a corporate event.
+
+    It is a sale (counts for the exemption and the result) but it is not a
+    trade made by the investor, so it is never day trade.
+    """
 
 
 @dataclass
@@ -90,7 +98,8 @@ class MonthlyBucket:
 
     def add(self, op):
         if self.ops:
-            assert isinstance(op, type(self.ops[0]))
+            kind = Buy if isinstance(self.ops[0], Buy) else Sell
+            assert isinstance(op, kind)
 
         self.ops.append(op)
 
@@ -166,7 +175,11 @@ class YearOperations:
 
     def _check_day_trade(self, operations):
         buy_days = {op.date for op in operations if isinstance(op, Buy)}
-        sell_days = {op.date for op in operations if isinstance(op, Sell)}
+        sell_days = {
+            op.date
+            for op in operations
+            if isinstance(op, Sell) and not isinstance(op, FractionAuction)
+        }
         same_day = sorted(buy_days & sell_days)
         if same_day:
             raise DayTradeError(
@@ -224,9 +237,21 @@ class YearOperations:
                     quantity -= item.quantity
                     total -= cost
                 elif isinstance(item, Split):
+                    if is_zero(quantity):
+                        logger.warning(
+                            '%s split on %s but there is no position: wrong ticker '
+                            'in eventos.json?',
+                            self.stock,
+                            item.date,
+                        )
                     quantity *= item.factor
                     logger.info('%s split x%s -> %s', self.stock, item.factor, quantity)
                 elif isinstance(item, Bonus):
+                    if is_zero(quantity):
+                        raise ValueError(
+                            f'{self.stock}: bonificação on {item.date} but there is '
+                            'no position. Wrong ticker or date in eventos.json?'
+                        )
                     received = item.quantity
                     if received is None:
                         received = quantity * item.percent / 100.0
