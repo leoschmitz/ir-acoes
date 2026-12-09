@@ -352,3 +352,147 @@ class TestSecondPass(TestCase):
         ):
             with self.assertRaises(InputError):
                 parse_events(raw)
+
+
+class TestThirdSweep(TestCase):
+    def test_large_line_with_rounded_price_is_accepted(self):
+        import os
+        import tempfile
+
+        from openpyxl import Workbook
+
+        from taxes.file_handlers import _parse_b3_file
+
+        workbook = Workbook()
+        sheet = workbook.active
+        sheet.title = 'Negociação'
+        sheet.append(
+            [
+                'Data do Negócio',
+                'Tipo de Movimentação',
+                'Mercado',
+                'Prazo/Vencimento',
+                'Instituição',
+                'Código de Negociação',
+                'Quantidade',
+                'Preço',
+                'Valor',
+            ]
+        )
+        # 1000 shares at an average of 10.0049, shown as Preço 10.00
+        sheet.append(
+            [
+                '02/01/2024',
+                'Compra',
+                'Mercado à Vista',
+                '-',
+                'X',
+                'PETR4',
+                1000,
+                10.0,
+                10004.9,
+            ]
+        )
+        # a typo in Valor is still caught
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, 'b3.xlsx')
+            workbook.save(path)
+            stocks = _parse_b3_file(path)
+            self.assertEqual(stocks[2024]['PETR4'][0].total, 10004.9)
+
+            sheet.append(
+                [
+                    '03/01/2024',
+                    'Compra',
+                    'Mercado à Vista',
+                    '-',
+                    'X',
+                    'VALE3',
+                    10,
+                    60.0,
+                    660.0,
+                ]
+            )
+            workbook.save(path)
+            with self.assertRaises(InputError):
+                _parse_b3_file(path)
+
+    def test_zero_value_fraction_auction(self):
+        _, events = parse_events(
+            [
+                {
+                    'tipo': 'leilao-fracao',
+                    'data': '2024-03-10',
+                    'codigo': 'AAAA3',
+                    'quantidade': 0.4,
+                    'valor': 0,
+                }
+            ]
+        )
+        report = Report(
+            {'AAAA3': {'total': 104.0, 'quantidade': 10.4}},
+            {YEAR: {'AAAA3': [data.Buy('AAAA3', 5, 10.0, d(2, 5), 50.0)]}},
+            events=events,
+        )
+        report.prepare()
+        self.assertAlmostEqual(report.stocks[0].accumulated_quantity(), 15)
+
+    def test_event_tickers_are_normalized(self):
+        renames, events = parse_events(
+            [
+                {
+                    'tipo': 'desdobramento',
+                    'data': '2024-03-10',
+                    'codigo': 'aaaa3 ',
+                    'fator': 2,
+                },
+                {
+                    'tipo': 'mudanca-codigo',
+                    'data': '2024-05-10',
+                    'codigo': 'aaaa3f',
+                    'novo-codigo': 'bbbb3',
+                },
+            ]
+        )
+        self.assertEqual(events[0].stock, 'AAAA3')
+        self.assertEqual(renames[0][1:], ('AAAA3', 'BBBB3'))
+
+    def test_position_tickers_are_normalized(self):
+        from taxes.file_handlers import normalize_positions
+
+        positions = normalize_positions({'petr4': {'total': 10, 'quantidade': 1}})
+        self.assertEqual(list(positions), ['PETR4'])
+        with self.assertRaises(InputError):
+            normalize_positions(
+                {
+                    'PETR4': {'total': 10, 'quantidade': 1},
+                    'PETR4F': {'total': 10, 'quantidade': 1},
+                }
+            )
+
+    def test_positions_must_be_objects(self):
+        with self.assertRaises(InputError):
+            validate_positions([])
+        with self.assertRaises(InputError):
+            validate_positions({'A': 100})
+
+    def test_split_factor_direction(self):
+        for kind, factor in (
+            ('grupamento', 10),
+            ('desdobramento', 0.5),
+            ('desdobramento', 1),
+        ):
+            with self.assertRaises(InputError):
+                parse_events(
+                    [
+                        {
+                            'tipo': kind,
+                            'data': '2024-03-10',
+                            'codigo': 'A',
+                            'fator': factor,
+                        }
+                    ]
+                )
+        parse_events(
+            [{'tipo': 'grupamento', 'data': '2024-03-10', 'codigo': 'A', 'fator': 0.1}]
+        )
